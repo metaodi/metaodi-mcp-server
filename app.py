@@ -30,10 +30,17 @@ async def make_request(url: str, params: dict[str, Any] | None = None) -> dict[s
 
 def format_calendar_entry(entry: dict) -> str:
     """Format an OpenERZ calendar entry into a readable string."""
-    return f"""
-Date: {entry.get("date", "Unknown")}
-Waste Type: {entry.get("waste_type", "Unknown")}
-"""
+    lines = [
+        f"Date: {entry.get('date', 'Unknown')}",
+        f"Waste Type: {entry.get('waste_type', 'Unknown')}",
+    ]
+    if entry.get("area"):
+        lines.append(f"Area: {entry['area']}")
+    if entry.get("station"):
+        lines.append(f"Station: {entry['station']}")
+    if entry.get("description"):
+        lines.append(f"Description: {entry['description']}")
+    return "\n".join(lines)
 
 async def get_waste_collection_data(region: str, waste_type: str | None = None, area: str | None = None) -> str:
     """Get next waste collection for a region and waste type.
@@ -46,7 +53,7 @@ async def get_waste_collection_data(region: str, waste_type: str | None = None, 
     regions_url = f"{OPENERZ_API}/parameter/regions"
     regions_data = await make_request(regions_url)
 
-    if region not in regions_data.get("result", []):
+    if not regions_data or region not in regions_data.get("result", []):
         return f"Region '{region}' is not valid. Use the 'list_waste_regions' tool to see valid values."
 
     # Try to fetch calendar entries for the region
@@ -110,19 +117,34 @@ async def get_next_waste_collection(region: str, area: str | None = None) -> str
 
 
 @mcp.tool()
-async def list_waste_regions() -> str:
-    """List valid region identifiers from the OpenERZ API.
+async def list_waste_regions(canton: str | None = None) -> str:
+    """List valid region identifiers from the OpenERZ API (municipalities all over Switzerland).
 
-    This tool queries the API and returns a human-readable list of region ids/names
+    Returns one line per region with its id, name, canton and available waste types,
     so callers can provide a valid `region` value to `get_next_waste_collection`.
+
+    Args:
+        canton: Optional two-letter canton abbreviation to filter by (e.g. "ZH", "BE")
     """
-    url = f"{OPENERZ_API}/parameter/regions"
-    data = await make_request(url)
+    data = await make_request(f"{OPENERZ_API}/regions")
     if not data:
         return "Unable to fetch regions from OpenERZ API."
 
-    regions = data["result"]
-    return "\n".join(regions)
+    regions = data.get("result", [])
+    if canton:
+        regions = [r for r in regions if str(r.get("canton", "")).upper() == canton.upper()]
+        if not regions:
+            return f"No regions found for canton '{canton}'."
+
+    lines = []
+    for r in regions:
+        line = f"- {r.get('region')}: {r.get('name', r.get('region'))}"
+        if r.get("canton"):
+            line += f" ({r['canton']})"
+        if r.get("types"):
+            line += f" — types: {', '.join(r['types'])}"
+        lines.append(line)
+    return "\n".join(lines)
 
 
 @mcp.tool()
@@ -158,90 +180,174 @@ async def list_waste_types(region: str) -> str:
     return "\n".join(waste_types)
 
 
-# Tecdottir (Weather) Tools
+# Tecdottir (Weather & Air Quality) Tools
 
-def format_measurement(measurement: dict) -> str:
-    """Format a tecdottir measurement entry into a readable string."""
-    def safe_value(val, unit=""):
-        v = val.get('value', 'Unknown') if isinstance(val, dict) else 'Unknown'
-        if v is None or v == 'None' or v == 'Unknown':
-            return 'Unknown'
-        u = val.get('unit', '') if isinstance(val, dict) else ''
-        return f"{v} {u}".strip()
+# (label, field) pairs in display order, see https://tecdottir.metaodi.ch/docs/
+WEATHER_FIELDS = [
+    ("Temperature (Air)", "air_temperature"),
+    ("Temperature (Water, Lake of Zurich)", "water_temperature"),
+    ("Humidity", "humidity"),
+    ("Dew Point", "dew_point"),
+    ("Pressure (QFE)", "barometric_pressure_qfe"),
+    ("Wind Speed (avg 10 min)", "wind_speed_avg_10min"),
+    ("Wind Force (avg 10 min)", "wind_force_avg_10min"),
+    ("Wind Direction", "wind_direction"),
+    ("Wind Gust (max 10 min)", "wind_gust_max_10min"),
+    ("Windchill", "windchill"),
+    ("Precipitation", "precipitation"),
+    ("Global Radiation", "global_radiation"),
+    ("Water Level", "water_level"),
+]
 
-    timestamp = measurement.get('timestamp_cet', {"value": "Unknown", "unit": ""})
-    temp_air = measurement.get('air_temperature', {"value": "Unknown", "unit": ""})
-    temp_water = measurement.get('water_temperature', {"value": "Unknown", "unit": ""})
-    humidity = measurement.get('humidity_percent', {"value": "Unknown", "unit": ""})
-    pressure = measurement.get('barometric_pressure_qfe', {"value": "Unknown", "unit": ""})
-    wind_speed = measurement.get('wind_speed_avg_10min', {"value": "Unknown", "unit": ""})
-    wind_direction = measurement.get('wind_direction', {"value": "Unknown", "unit": ""})
-    wind_gust = measurement.get('wind_gust_10min', {"value": "Unknown", "unit": ""})
-    wind_chill = measurement.get('windchill', {"value": "Unknown", "unit": ""})
-    water_level = measurement.get('water_level', {"value": "Unknown", "unit": ""})
-    precipitation = measurement.get('precipitation', {"value": "Unknown", "unit": ""})
-    return f"""
-Timestamp: {safe_value(timestamp)}
-Temperature (Air): {safe_value(temp_air)}
-Temperature (Water, Lake of Zurich): {safe_value(temp_water)}
-Humidity: {safe_value(humidity)}
-Pressure: {safe_value(pressure)}
-Wind Speed: {safe_value(wind_speed)}
-Wind Direction: {safe_value(wind_direction)}
-Wind Gust: {safe_value(wind_gust)}
-Windchill: {safe_value(wind_chill)}
-Water Level: {safe_value(water_level)}
-Precipitation: {safe_value(precipitation)}
-"""
+AIRQUALITY_FIELDS = [
+    ("NO2", "no2"),
+    ("NO", "no"),
+    ("NOx", "nox"),
+    ("O3", "o3"),
+    ("PM10", "pm10"),
+    ("PM2.5", "pm25"),
+    ("CO", "co"),
+    ("SO2", "so2"),
+]
 
 
-@mcp.tool()
-async def list_weather_stations() -> str:
-    """List all available weather stations from Tecdottir.
+def format_value(val: Any) -> str | None:
+    """Format a tecdottir value object ({value, unit, status}), None if not measured."""
+    if not isinstance(val, dict) or val.get("value") is None:
+        return None
+    text = f"{val['value']} {val.get('unit', '')}".strip()
+    status = val.get("status")
+    if status and status != "ok":
+        text += f" ({status})"
+    return text
 
-    This tool queries the Tecdottir weather API and returns available station identifiers.
-    """
-    url = f"{TECDOTTIR_API}/stations"
-    data = await make_request(url)
+
+def format_measurement(entry: dict) -> str:
+    """Format a tecdottir measurement entry (weather or air quality) into a readable string."""
+    values = entry.get("values", {})
+    fields = AIRQUALITY_FIELDS if entry.get("type") == "airquality" else WEATHER_FIELDS
+    timestamp = values.get("timestamp_cet", {}).get("value", "Unknown")
+    lines = [f"Station: {entry.get('station', 'Unknown')}", f"Timestamp: {timestamp}"]
+    for label, field in fields:
+        formatted = format_value(values.get(field))
+        if formatted is not None:
+            lines.append(f"{label}: {formatted}")
+    return "\n".join(lines)
+
+
+async def fetch_stations(station_type: str | None = None) -> list[dict] | None:
+    params = {"type": station_type} if station_type else None
+    data = await make_request(f"{TECDOTTIR_API}/stations", params=params)
     if not data:
-        return "Unable to fetch weather stations from Tecdottir API."
-
-    stations = data.get("result", {})
-    if not stations:
-        return "No weather stations available."
-    
-    station_list = [f"- {s.get('title', s.get('slug', 'Unknown'))} (id: {s.get('slug', 'Unknown')})" for s in stations]
-    return "\n".join(station_list)
+        return None
+    return data.get("result", [])
 
 
-@mcp.tool()
-async def get_weather_measurements(station: str, start_date: str | None = None, end_date: str | None = None, limit: int = 10) -> str:
-    """Get weather measurements for a specific station from Tecdottir.
+async def get_tecdottir_measurements(
+    station_type: str,
+    station: str | None,
+    start_date: str | None,
+    end_date: str | None,
+    limit: int,
+    sort: str | None,
+) -> str:
+    stations = await fetch_stations(station_type)
+    if stations is None:
+        return "Unable to fetch stations from Tecdottir API."
+    slugs = [s.get("slug") for s in stations]
+    if station and station not in slugs:
+        return (
+            f"Station '{station}' is not a valid {station_type} station. "
+            f"Valid values: {', '.join(slugs)}. Use the 'list_weather_stations' tool for details."
+        )
 
-    Args:
-        station: The station identifier to get measurements for (e.g., "tiefenbrunnen")
-        start_date: Optional start date in format YYYY-MM-DD
-        end_date: Optional end date in format YYYY-MM-DD
-        limit: Maximum number of measurements to return (default: 10, max: 1000)
-    """
-    url = f"{TECDOTTIR_API}/measurements/{station}"
-    params = {"limit": min(limit, 1000)}
-    
+    endpoint = "weather" if station_type == "weather" else "airquality"
+    url = f"{TECDOTTIR_API}/{endpoint}" + (f"/{station}" if station else "")
+    params: dict[str, Any] = {
+        "limit": max(1, min(limit, 1000)),
+        "sort": sort or "timestamp_cet desc",
+    }
     if start_date:
         params["startDate"] = start_date
     if end_date:
         params["endDate"] = end_date
-    
+
     data = await make_request(url, params=params)
     if not data:
-        return f"Unable to fetch measurements for station '{station}' from Tecdottir API."
+        return f"Unable to fetch {station_type} measurements from Tecdottir API (check the date format and sort parameter)."
 
     measurements = data.get("result", [])
     if not measurements:
-        return f"No measurements found for station '{station}' with the given criteria."
-    
-    formatted = [format_measurement(m["values"]) for m in measurements]
-    return "\n".join(formatted)
+        return f"No {station_type} measurements found for the given criteria."
+
+    header = f"Showing {len(measurements)} of {data.get('total_count', len(measurements))} matching measurements."
+    formatted = [format_measurement(m) for m in measurements]
+    return header + "\n\n" + "\n---\n".join(formatted)
+
+
+@mcp.tool()
+async def list_weather_stations() -> str:
+    """List all available Tecdottir stations in Zurich (weather and air quality stations).
+
+    Weather stations can be used with `get_weather_measurements`,
+    air quality stations with `get_air_quality_measurements`.
+    """
+    stations = await fetch_stations()
+    if stations is None:
+        return "Unable to fetch stations from Tecdottir API."
+    if not stations:
+        return "No stations available."
+
+    return "\n".join(
+        f"- {s.get('title', s.get('slug', 'Unknown'))} (id: {s.get('slug', 'Unknown')}, type: {s.get('type', 'unknown')})"
+        for s in stations
+    )
+
+
+@mcp.tool()
+async def get_weather_measurements(
+    station: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    limit: int = 10,
+    sort: str | None = None,
+) -> str:
+    """Get weather measurements (10 minute values since 2007) from the Tecdottir weather stations at Lake Zurich.
+
+    Both stations measure air/water temperature, wind, pressure, dew point and humidity.
+    Precipitation, global radiation and water level are only measured at `mythenquai`.
+
+    Args:
+        station: Weather station id (`tiefenbrunnen` or `mythenquai`), omit to get both stations
+        start_date: Optional start date (local date, inclusive) in format YYYY-MM-DD
+        end_date: Optional end date (local date, exclusive) in format YYYY-MM-DD
+        limit: Maximum number of measurements to return (default: 10, max: 1000)
+        sort: Optional sort order, e.g. "air_temperature desc" (default: "timestamp_cet desc", latest first)
+    """
+    return await get_tecdottir_measurements("weather", station, start_date, end_date, limit, sort)
+
+
+@mcp.tool()
+async def get_air_quality_measurements(
+    station: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    limit: int = 10,
+    sort: str | None = None,
+) -> str:
+    """Get hourly air quality measurements (NO2, O3, PM10, PM2.5, ... since 1983) of the city of Zurich from Tecdottir.
+
+    Not every station measures every pollutant.
+
+    Args:
+        station: Air quality station id (`stampfenbachstrasse`, `schimmelstrasse`, `rosengartenstrasse`
+            or `heubeeribueel`), omit to get all stations
+        start_date: Optional start date (local date, inclusive) in format YYYY-MM-DD
+        end_date: Optional end date (local date, exclusive) in format YYYY-MM-DD
+        limit: Maximum number of measurements to return (default: 10, max: 1000)
+        sort: Optional sort order, e.g. "no2 desc" (default: "timestamp_cet desc", latest first)
+    """
+    return await get_tecdottir_measurements("airquality", station, start_date, end_date, limit, sort)
 
 
 def main():
@@ -259,13 +365,14 @@ def get_available_tools() -> str:
 ## OpenERZ (Waste Collection)
 - get_next_waste_collection(region, area?) — Get next waste collection schedule
 - get_next_waste_collection_for_type(waste_type, region, area?) — Get collection for specific waste type
-- list_waste_regions() — List available regions
+- list_waste_regions(canton?) — List available regions (optionally filtered by canton)
 - list_waste_areas(region) — List areas for a region
 - list_waste_types(region) — List waste types for a region
 
-## Tecdottir (Weather)
-- list_weather_stations() — List available weather stations in Zurich area
-- get_weather_measurements(station, start_date?, end_date?, limit?) — Get weather data
+## Tecdottir (Weather & Air Quality)
+- list_weather_stations() — List available weather and air quality stations in Zurich
+- get_weather_measurements(station?, start_date?, end_date?, limit?, sort?) — Get weather data
+- get_air_quality_measurements(station?, start_date?, end_date?, limit?, sort?) — Get air quality data
 """
 
 

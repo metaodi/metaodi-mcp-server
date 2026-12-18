@@ -229,6 +229,7 @@ async def test_mcp_endpoint_list_tools():
                 "list_waste_types",
                 "list_weather_stations",
                 "get_weather_measurements",
+                "get_air_quality_measurements",
             ]
             
             for expected_tool in expected_tools:
