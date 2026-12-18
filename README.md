@@ -9,13 +9,14 @@ The server is deployed at: **https://mcp.metaodi.ch**
 ### OpenERZ (Waste Collection)
 - `get_next_waste_collection(region, area?)`
 - `get_next_waste_collection_for_type(waste_type, region, area?)`
-- `list_waste_regions()`
+- `list_waste_regions(canton?)`
 - `list_waste_areas(region)`
 - `list_waste_types(region)`
 
-### Tecdottir (Weather)
+### Tecdottir (Weather & Air Quality)
 - `list_weather_stations()`
-- `get_weather_measurements(station, start_date?, end_date?, limit?)`
+- `get_weather_measurements(station?, start_date?, end_date?, limit?, sort?)`
+- `get_air_quality_measurements(station?, start_date?, end_date?, limit?, sort?)`
 
 ## Using the Server
 
